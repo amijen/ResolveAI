@@ -205,6 +205,23 @@ class Agent:
             g.add_edge(n, END)
         return g.compile()
 
+    # User Experience (UX) and Enterprise Frontend integration
+    async def stream(self, message: str, history: list[dict[str, str]] | None = None):
+        """Yield (node_name, update) as each graph node finishes, then ("final", merged_state)."""
+        state: dict[str, Any] = {}
+        try:
+            async for chunk in self.graph.astream({"message": message, "history": history or []},
+                                                  {"recursion_limit": 25}, stream_mode="updates"):
+                for node, upd in chunk.items():
+                    state.update(upd)
+                    yield node, upd
+        except Exception as e:
+            log.exception("agent failed: %s", e)
+            state = {"answer": P.MESSAGES["escalate"][state.get("lang", "en")], "source_type": "none",
+                     "citations": [], "suggest_ticket": True, "lang": state.get("lang", "en"),
+                     "trace": state.get("trace", []) + [f"fatal: {e.__class__.__name__}"]}
+        yield "final", state
+
     async def run(self, message: str, history: list[dict[str, str]] | None = None) -> State:
         try:
             return await self.graph.ainvoke({"message": message, "history": history or []},
