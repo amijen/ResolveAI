@@ -15,6 +15,13 @@ from app.retrieval.web import WebHit, WebSearch
 
 log = logging.getLogger("agent")
 _CITE = re.compile(r"\[(\d+)\]")
+_FANCY_CITE = re.compile(r"【\s*(\d+)[^】]*】")  # gpt-oss sometimes writes 【1†L1-L4】 instead of [1]
+_CITE_REMINDER = ("\n\nIMPORTANT: your previous reply had no valid citations. Rewrite it citing sources inline "
+                  "ONLY as [1], [2] (square brackets around the source number), at the end of each step.")
+
+
+def normalize_citations(ans: str) -> str:
+    return _FANCY_CITE.sub(lambda m: f"[{m.group(1)}]", ans)
 
 
 class State(TypedDict, total=False):
@@ -57,7 +64,7 @@ class Agent:
             d = await self.llm.json(self.s.llm_model_small, P.ANALYZE, user)
         except Exception as e:  # degrade: treat as an English IT issue with the raw text
             log.warning("analyze failed: %s", e)
-            d = {}
+            d = {"_failed": True}
         lang = d.get("lang") if d.get("lang") in ("en", "fr") else "en"
         intent = d.get("intent") if d.get("intent") in ("it_issue", "smalltalk", "out_of_scope", "clarify") else "it_issue"
         q = (d.get("standalone_query") or st["message"]).strip()
@@ -66,7 +73,8 @@ class Agent:
             "query_en": (d.get("query_en") or q).strip(),
             "clarifying_question": (d.get("clarifying_question") or "").strip(),
             "security_incident": bool(d.get("security_incident")),
-            "trace": [f"analyze: lang={lang} intent={intent} sec={bool(d.get('security_incident'))} q_en={q!r}"],
+            "trace": [f"analyze: lang={lang} intent={intent} sec={bool(d.get('security_incident'))} q_en={q!r}"
+                      + (" (analyze failed, fallback)" if d.get("_failed") else "")],
         }
 
     async def chat_reply(self, st: State) -> State:
@@ -107,13 +115,23 @@ class Agent:
             ok, why = True, f"grader error, trusting score ({e.__class__.__name__})"
         return {"kb_sufficient": ok, "trace": st["trace"] + [f"grade_kb: sufficient={ok} ({why})"]}
 
+    async def _generate(self, system: str, user: str, n_sources: int) -> tuple[str, list[int]]:
+        """Generate an answer and return it with its valid citation numbers; retry once if none are usable."""
+        ans, used = "", []
+        for attempt in range(2):
+            ans = normalize_citations(await self.llm.text(
+                self.s.llm_model_main, system, user + (_CITE_REMINDER if attempt else ""), max_tokens=2000))
+            used = sorted({int(n) for n in _CITE.findall(ans) if 1 <= int(n) <= n_sources})
+            if used:
+                break
+        return ans, used
+
     async def answer_kb(self, st: State) -> State:
         hits = st["kb_hits"]
         ctx = "\n\n".join(f"[{i+1}] {h.label}\n{h.text}" for i, h in enumerate(hits))
-        ans = await self.llm.text(
-            self.s.llm_model_main, P.ANSWER_KB.format(lang_name=P.LANG_NAME[st["lang"]]),
-            f"Employee problem: {st['standalone_query']}\n\nKB sources:\n{ctx}", max_tokens=2000)
-        used = sorted({int(n) for n in _CITE.findall(ans) if 1 <= int(n) <= len(hits)})
+        ans, used = await self._generate(
+            P.ANSWER_KB.format(lang_name=P.LANG_NAME[st["lang"]]),
+            f"Employee problem: {st['standalone_query']}\n\nKB sources:\n{ctx}", len(hits))
         if not used:  # groundedness gate: no valid citation -> do not show the answer
             return {"answer": "", "kb_sufficient": False, "trace": st["trace"] + ["answer_kb: no valid citation -> reject"]}
         cites = [{"n": n, "type": "kb", "label": hits[n-1].label, "doc_id": hits[n-1].doc_id,
@@ -149,10 +167,9 @@ class Agent:
     async def answer_web(self, st: State) -> State:
         hits = st["web_hits"][:4]
         ctx = "\n\n".join(f"[{i+1}] {h.title} ({h.url})\n{h.content[:1500]}" for i, h in enumerate(hits))
-        ans = await self.llm.text(
-            self.s.llm_model_main, P.ANSWER_WEB.format(lang_name=P.LANG_NAME[st["lang"]]),
-            f"Employee problem: {st['standalone_query']}\n\nOfficial documentation excerpts:\n{ctx}", max_tokens=2000)
-        used = sorted({int(n) for n in _CITE.findall(ans) if 1 <= int(n) <= len(hits)})
+        ans, used = await self._generate(
+            P.ANSWER_WEB.format(lang_name=P.LANG_NAME[st["lang"]]),
+            f"Employee problem: {st['standalone_query']}\n\nOfficial documentation excerpts:\n{ctx}", len(hits))
         if not used:
             return {"answer": "", "web_sufficient": False, "trace": st["trace"] + ["answer_web: no valid citation -> reject"]}
         cites = [{"n": n, "type": "web", "label": hits[n-1].title, "url": hits[n-1].url} for n in used]
@@ -174,11 +191,15 @@ class Agent:
 
     @staticmethod
     def _after_grade_kb(st: State) -> str:
-        return "answer_kb" if st.get("kb_sufficient") else "web_search"
+        if st.get("kb_sufficient"):
+            return "answer_kb"
+        return "escalate" if st.get("security_incident") else "web_search"  # never improvise on security incidents
 
     @staticmethod
     def _after_answer_kb(st: State) -> str:
-        return END if st.get("answer") else "web_search"
+        if st.get("answer"):
+            return END
+        return "escalate" if st.get("security_incident") else "web_search"
 
     @staticmethod
     def _after_grade_web(st: State) -> str:

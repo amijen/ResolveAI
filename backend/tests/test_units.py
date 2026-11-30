@@ -40,3 +40,11 @@ def test_emergency_playbook_section_detected():
     chunks = chunk_doc(parse_docx(next(KB.glob("*106*.docx"))))
     scen = [c for c in chunks if c.subsection.startswith("Scenario A")]
     assert scen and "Emergency Playbooks" in scen[0].section
+
+
+def test_normalize_citations_handles_gpt_oss_format():
+    from app.agent.graph import _CITE, normalize_citations
+    out = normalize_citations("Use OrbStack【1†L1-L4】 then verify【2†L5-L7】 and [3].")
+    assert out == "Use OrbStack[1] then verify[2] and [3]."
+    assert sorted({int(n) for n in _CITE.findall(out)}) == [1, 2, 3]
+    assert normalize_citations("no citations here") == "no citations here"

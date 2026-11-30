@@ -14,7 +14,7 @@ class LLM:
     def __init__(self, settings: Settings | None = None):
         s = settings or get_settings()
         self.s = s
-        self.client = AsyncOpenAI(base_url=s.llm_base_url, api_key=s.llm_api_key, timeout=45.0, max_retries=2)
+        self.client = AsyncOpenAI(base_url=s.llm_base_url, api_key=s.llm_api_key, timeout=60.0, max_retries=s.llm_max_retries)
 
     @staticmethod
     def _extra(model: str) -> dict[str, Any]:

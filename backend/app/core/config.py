@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_model_main: str = ""
     llm_model_small: str = ""
+    llm_max_retries: int = 6   # provider 429/5xx retries (the SDK honors Retry-After)
 
 
     pinecone_api_key: str = ""
